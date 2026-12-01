@@ -8,3 +8,7 @@
 /captures
 .externalNativeBuild
 .cxx
+# Signing material must never be committed to this public repository
+*.jks
+*.keystore
+**/thabat-release.jks
