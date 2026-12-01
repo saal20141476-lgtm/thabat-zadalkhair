@@ -2,7 +2,8 @@ name: Build Thabat APK
 
 on:
   push:
-    branches: [ main, master ]
+    paths:
+      - 'Thabat-ZadAlKhair-Safe.zip'
   workflow_dispatch:
 
 permissions:
@@ -14,12 +15,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Unzip Project Archive
+      - name: Verify and extract safe project archive
         run: |
-          ZIP_FILE=$(find . -maxdepth 1 -type f -name '*.zip' -print -quit)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "Project ZIP archive not found in repository root."
+          ZIP_FILE="Thabat-ZadAlKhair-Safe.zip"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "Required safe project archive not found: $ZIP_FILE"
             exit 1
           fi
           unzip -o "$ZIP_FILE" -d project_src
@@ -33,6 +36,23 @@ jobs:
             exit 1
           fi
 
+      - name: Configure signing key from repository secrets
+        env:
+          THABAT_KEYSTORE_BASE64: ${{ secrets.THABAT_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$THABAT_KEYSTORE_BASE64" ] && \
+             [ -n "${{ secrets.THABAT_STORE_PASSWORD }}" ] && \
+             [ -n "${{ secrets.THABAT_KEY_ALIAS }}" ] && \
+             [ -n "${{ secrets.THABAT_KEY_PASSWORD }}" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/thabat-release.jks"
+            printf '%s' "$THABAT_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            test -s "$KEYSTORE_PATH"
+            echo "THABAT_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "Signing secrets found. A signed release APK will be built."
+          else
+            echo "Signing secrets are not fully configured. A debug-signed APK will be built."
+          fi
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -44,56 +64,51 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Configure Debug Signing
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          THABAT_STORE_PASSWORD: ${{ secrets.THABAT_STORE_PASSWORD }}
+          THABAT_KEY_ALIAS: ${{ secrets.THABAT_KEY_ALIAS }}
+          THABAT_KEY_PASSWORD: ${{ secrets.THABAT_KEY_PASSWORD }}
+        run: |
+          if [ -n "$THABAT_KEYSTORE_PATH" ]; then
+            gradle assembleRelease --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
+
+      - name: Prepare Stable APK Filename
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("app/build.gradle")
-          s = p.read_text()
-          guard = '''            if (!System.getenv("THABAT_KEYSTORE_PATH")) {
-                          throw new GradleException("Missing THABAT_KEYSTORE_PATH. Configure GitHub signing secrets before building a release.")
-                      }
-          '''
-          s = s.replace(guard, "")
-          s = s.replace("debug {\n            signingConfig signingConfigs.release", "debug {\n            signingConfig signingConfigs.debug")
-          s += """
-          
-          // Remove legacy split Kotlin stdlib artifacts that duplicate classes
-          // already included in kotlin-stdlib 1.8.22.
-          configurations.configureEach {
-              exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-jdk7"
-              exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-jdk8"
-          }
-          """
-          p.write_text(s)
-          print("Debug build configured to use Android's automatic debug key.")
-          PY
-
-      - name: Build installable Debug APK (no user secrets required)
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleDebug --no-daemon
-
-      - name: Prepare APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          APK=$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)
-          test -n "$APK"
-          mkdir -p release_output
-          cp "$APK" release_output/Thabat-ZadAlKhair-Debug.apk
+          APK_FILE=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Found built APK: $APK_FILE"
+          test -n "$APK_FILE"
+          mkdir -p app/build/outputs/apk/release
+          if [ "$APK_FILE" != "app/build/outputs/apk/release/Thabat-ZadAlKhair.apk" ]; then
+            cp "$APK_FILE" app/build/outputs/apk/release/Thabat-ZadAlKhair.apk
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Thabat-ZadAlKhair-Debug-APK
-          path: ${{ env.PROJECT_DIR }}/release_output/Thabat-ZadAlKhair-Debug.apk
+          name: Thabat-ZadAlKhair-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/Thabat-ZadAlKhair.apk
           if-no-files-found: error
 
-      - name: Publish APK Release
+      - name: Publish Latest Direct Download Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="debug-v1.0.${{ github.run_number }}"
-          gh release create "$TAG" "${{ env.PROJECT_DIR }}/release_output/Thabat-ZadAlKhair-Debug.apk" \
-            --title "ثبات | زاد الخير - نسخة تجريبية ($TAG)" \
-            --notes "نسخة Android تجريبية موقعة تلقائياً بمفتاح Debug. لا تحتاج إلى أسرار توقيع. هذه ليست نسخة إنتاج نهائية."
+          if [ -n "${{ secrets.THABAT_KEYSTORE_BASE64 }}" ]; then
+            TAG="v1.0.${{ github.run_number }}"
+            TITLE="ثبات | زاد الخير ($TAG)"
+            NOTES="إصدار Android موقّع بمفتاح التطبيق الأصلي."
+          else
+            TAG="debug-v1.0.${{ github.run_number }}"
+            TITLE="ثبات | زاد الخير - نسخة تجريبية ($TAG)"
+            NOTES="نسخة تجريبية موقعة بمفتاح Debug. أضف أسرار التوقيع لإصدار نسخة تحديث رسمية متوافقة."
+          fi
+          gh release create "$TAG" "${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/Thabat-ZadAlKhair.apk" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --latest
